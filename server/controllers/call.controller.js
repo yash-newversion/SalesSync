@@ -391,24 +391,26 @@ async function handleAiCallWebhook(req, res, next) {
     }
 
     const shouldUpdateStatus =
-      auto_update_status && ai_suggested_status && DSA_STATUSES.includes(ai_suggested_status);
+      Boolean(auto_update_status && ai_suggested_status && DSA_STATUSES.includes(ai_suggested_status));
+    const shouldSetDnc = shouldUpdateStatus && ai_suggested_status === 'Do Not Contact';
     const isRetryAttempt = call_status === 'failed' || call_status === 'no_answer';
 
     await client.query(
       `UPDATE dsas
        SET last_contacted_at = NOW(),
-           status = CASE WHEN $1 THEN $2 ELSE status END,
-           do_not_contact = CASE WHEN $1 AND $2 = 'Do Not Contact' THEN TRUE ELSE do_not_contact END,
+           status = CASE WHEN $1 THEN $2::varchar ELSE status END,
+           do_not_contact = CASE WHEN $3 THEN TRUE ELSE do_not_contact END,
            retry_count = CASE
-             WHEN $3 THEN retry_count + 1
-             WHEN $4 = 'completed' THEN 0
+             WHEN $4 THEN retry_count + 1
+             WHEN $5::varchar = 'completed' THEN 0
              ELSE retry_count
            END,
            updated_at = NOW()
-       WHERE id = $5`,
+       WHERE id = $6`,
       [
-        Boolean(shouldUpdateStatus),
+        shouldUpdateStatus,
         ai_suggested_status || 'Contacted',
+        shouldSetDnc,
         isRetryAttempt,
         call_status,
         resolvedDsaId,

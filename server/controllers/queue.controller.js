@@ -1,6 +1,8 @@
 const db = require('../config/db');
+const { ACTIVE_CALL_STATUSES } = require('../constants');
 const {
   syncAllEligibilities,
+  syncDsaEligibility,
   getCallingSettings,
   isWithinCallingHours,
 } = require('../services/eligibility.service');
@@ -194,9 +196,122 @@ async function updateSettings(req, res, next) {
   }
 }
 
+async function claimLeadForCalling(req, res, next) {
+  const client = await db.getClient();
+  try {
+    await syncAllEligibilities(client);
+    const { dsa_id = null, city = '', state = '', priority = '', provider = 'pipecat' } = req.body || {};
+
+    await client.query('BEGIN');
+
+    const conditions = [`d.calling_eligibility = 'Eligible'`];
+    const params = [];
+
+    if (dsa_id) {
+      params.push(parseInt(dsa_id, 10));
+      conditions.push(`d.id = $${params.length}`);
+    }
+    if (city && String(city).trim()) {
+      params.push(String(city).trim());
+      conditions.push(`LOWER(d.city) = LOWER($${params.length})`);
+    }
+    if (state && String(state).trim()) {
+      params.push(String(state).trim());
+      conditions.push(`LOWER(d.state) = LOWER($${params.length})`);
+    }
+    if (priority && String(priority).trim()) {
+      params.push(String(priority).trim());
+      conditions.push(`d.priority = $${params.length}`);
+    }
+
+    const selectSql = `
+      SELECT d.*
+      FROM dsas d
+      WHERE ${conditions.join(' AND ')}
+        AND NOT EXISTS (
+          SELECT 1 FROM calls c
+          WHERE c.dsa_id = d.id AND c.call_status = ANY($${params.length + 1}::text[])
+        )
+      ORDER BY
+        CASE WHEN d.next_followup_at IS NOT NULL AND d.next_followup_at <= NOW() THEN 0 ELSE 1 END,
+        CASE WHEN d.status = 'New Lead' THEN 0 ELSE 1 END,
+        CASE d.priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 ELSE 2 END,
+        COALESCE(d.last_contacted_at, d.created_at) ASC,
+        d.id ASC
+      LIMIT 1
+      FOR UPDATE OF d SKIP LOCKED
+    `;
+
+    const leadRes = await client.query(selectSql, [...params, ACTIVE_CALL_STATUSES]);
+    if (leadRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({
+        locked: false,
+        error: dsa_id
+          ? 'Requested lead is not eligible or is already locked for calling.'
+          : 'No eligible leads available to lock in the calling queue.',
+      });
+    }
+
+    const lead = leadRes.rows[0];
+    const callRes = await client.query(
+      `INSERT INTO calls (dsa_id, initiated_by, direction, provider, call_status, started_at, metadata)
+       VALUES ($1, $2, 'outbound', $3, 'queued', NOW(), '{"locked_from_queue": true}'::jsonb)
+       RETURNING *`,
+      [lead.id, req.user?.id || null, provider]
+    );
+
+    const updatedLead = await syncDsaEligibility(lead.id, client);
+    await client.query('COMMIT');
+
+    res.status(201).json({
+      locked: true,
+      lead: updatedLead,
+      call: callRes.rows[0],
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    next(err);
+  } finally {
+    client.release();
+  }
+}
+
+async function releaseLeadLock(req, res, next) {
+  const client = await db.getClient();
+  try {
+    const callId = parseInt(req.params.callId, 10);
+    if (!callId) return res.status(400).json({ error: 'Invalid call ID.' });
+
+    await client.query('BEGIN');
+    const callRes = await client.query(
+      `UPDATE calls
+       SET call_status = 'cancelled', ended_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND call_status = 'queued'
+       RETURNING *`,
+      [callId]
+    );
+    if (callRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Queued call lock not found.' });
+    }
+
+    const updatedLead = await syncDsaEligibility(callRes.rows[0].dsa_id, client);
+    await client.query('COMMIT');
+    res.json({ released: true, call: callRes.rows[0], lead: updatedLead });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    next(err);
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
   getCallingQueue,
   getSettings,
   updateSettings,
+  claimLeadForCalling,
+  releaseLeadLock,
 };
 

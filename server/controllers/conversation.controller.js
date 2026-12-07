@@ -121,6 +121,8 @@ async function createConversation(req, res, next) {
     const currentStatus = dsaRes.rows[0].status;
     const nextStatus = dsa_status || (currentStatus === 'New Lead' ? 'Contacted' : currentStatus);
 
+    const nextDnc = nextStatus === 'Do Not Contact';
+
     await client.query(
       `UPDATE dsas
        SET last_contacted_at = GREATEST(
@@ -128,10 +130,10 @@ async function createConversation(req, res, next) {
              ($1::date + $2::time)::timestamptz
            ),
            status = $3,
-           do_not_contact = CASE WHEN $3 = 'Do Not Contact' THEN TRUE ELSE do_not_contact END,
+           do_not_contact = CASE WHEN $4 THEN TRUE ELSE do_not_contact END,
            updated_at = NOW()
-       WHERE id = $4`,
-      [dateVal, timeVal, nextStatus, dsa_id]
+       WHERE id = $5`,
+      [dateVal, timeVal, nextStatus, nextDnc, dsa_id]
     );
 
     await syncDsaEligibility(dsa_id, client);

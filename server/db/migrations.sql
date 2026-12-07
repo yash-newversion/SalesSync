@@ -76,4 +76,6 @@ CREATE INDEX IF NOT EXISTS idx_dsas_city ON dsas(city);
 CREATE INDEX IF NOT EXISTS idx_dsas_state ON dsas(state);
 CREATE INDEX IF NOT EXISTS idx_calls_active_status ON calls(dsa_id, call_status)
   WHERE call_status IN ('queued', 'initiated', 'ringing', 'in_progress');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_one_active_per_dsa ON calls(dsa_id)
+  WHERE call_status IN ('queued', 'initiated', 'ringing', 'in_progress');
 
